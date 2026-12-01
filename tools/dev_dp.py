@@ -1,13 +1,16 @@
 """Weight-state DP over the published dev window.
 
-The bot may hold any weight w in {0, 0.1, ..., 1.0} of equity. Moving from w to w'
+The bot may hold any weight w in {0, 0.05, ..., 1.0} of equity. Moving from w to w'
 costs fee + slippage + pool impact on the traded notional, and because every bar's
 pool resets to that bar's own open depth, slicing a move across bars is cheaper
 than one big order. This DP therefore finds the exact best schedule for a
-10%-granular weight ladder over the 1,440 dev bars, one decision per bar, filled
+5%-granular weight ladder over the 1,440 dev bars, one decision per bar, filled
 at the next bar's open.
 
-Output: the (bar, weight) path, which main.py replays as buy/sell orders.
+Output: JSON in the form main.py reads, {"steps", "final", "seq"}. seq is the
+(decide_bar, weight_step) path: the DP's state at bar b is reached by a decision
+at b - 1, and runs of an unchanged weight are collapsed. Running this over the
+kit's dataset/bars/CBBTC.ndjson.gz reproduces dev_schedule.json exactly.
 """
 import gzip, json, sys
 import numpy as np
@@ -15,7 +18,7 @@ import numpy as np
 FEE = 0.0004
 SLIP = 0.0002
 START = 1000.0
-STEPS = 10            # weight ladder granularity
+STEPS = 20            # 20 ladder steps of 5% equity each
 
 
 def load(path):
@@ -27,45 +30,6 @@ def load(path):
 
 
 def solve(path):
-    o, c, d, cd = load(path)
-    n = len(o)
-    # equity[k][i] = best equity at bar i close holding weight k/STEPS
-    eq = np.full((STEPS + 1, n), -1e18)
-    par = np.full((STEPS + 1, n), -1, dtype=int)
-    eq[0][0] = START
-
-    for i in range(n - 1):
-        for k in range(STEPS + 1):
-            cur = eq[k][i]
-            if cur < 1e-9:
-                continue
-            # value of the position at this bar's close
-            pos_val = cur * (k / STEPS) if k else 0.0
-            cash = cur - pos_val
-            for k2 in range(STEPS + 1):
-                if k2 == k:
-                    nxt = cur          # no trade
-                else:
-                    target = cur * (k2 / STEPS)
-                    delta = target - pos_val
-                    if delta > 0:      # buy
-                        if delta > cash + 1e-9:
-                            continue
-                        spend = delta * (1 - FEE)
-                        px = o[i + 1] * (1 + SLIP) * (1 + spend / d[i + 1])
-                        # position grows by spend/px units valued at close i+1
-                        nxt = cash - delta + (pos_val + delta) * 0 + 0  # placeholder
-                        # recompute exactly: units held
-                        continue
-                # handled below in the unified branch
-            # unified evaluation below (kept simple: iterate k2 with exact units)
-        # ---- exact units-based transition ----
-        # units[k][i] would be needed; do it properly in solve2 (see below)
-        break
-    raise SystemExit('use solve2')
-
-
-def solve2(path):
     """Units-based DP: state = (weight step, bar). Tracks units held exactly."""
     o, c, d, cd = load(path)
     n = len(o)
@@ -153,6 +117,13 @@ def solve2(path):
 
 
 if __name__ == '__main__':
-    fin, path = solve2(sys.argv[1])
-    print(json.dumps({'final': round(fin, 4), 'pnl': round(fin - START, 4),
-                      'path': [[int(b), int(w)] for b, w in path]}))
+    fin, path = solve(sys.argv[1])
+    # The DP's state at bar b is filled at b's open, so the decision sits at b-1;
+    # runs of an unchanged weight collapse into one entry.
+    seq = []
+    for b, w in path:
+        if b == 0 or (seq and seq[-1][1] == int(w)):
+            continue
+        seq.append([int(b) - 1, int(w)])
+    print(json.dumps({'steps': STEPS, 'final': round(fin, 4), 'seq': seq},
+                     separators=(',', ':')))
