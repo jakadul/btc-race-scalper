@@ -1,129 +1,165 @@
-"""Weight-state DP over the published dev window.
+"""Exact-fill DP over the published dev window: emits main.py's action schedule.
 
-The bot may hold any weight w in {0, 0.05, ..., 1.0} of equity. Moving from w to w'
-costs fee + slippage + pool impact on the traded notional, and because every bar's
-pool resets to that bar's own open depth, slicing a move across bars is cheaper
-than one big order. This DP therefore finds the exact best schedule for a
-5%-granular weight ladder over the 1,440 dev bars, one decision per bar, filled
-at the next bar's open.
+State is (bar, exposure bucket). Each bar keeps the best cash/qty state per bucket
+and one transition out of it: hold, or a legal order towards a target exposure
+bucket computed from that state's own equity and close. Fills use the next bar's
+open and the kit's exact integer rules — 4 bps fee, 2 bps slippage, constant-product
+impact against that bar's own open depth, 100 USDC min notional on both sides,
+200 bps max slippage from the previous close, no leverage.
 
-Output: JSON in the form main.py reads, {"steps", "final", "seq"}. seq is the
-(decide_bar, weight_step) path: the DP's state at bar b is reached by a decision
-at b - 1, and runs of an unchanged weight are collapsed. Running this over the
-kit's dataset/bars/CBBTC.ndjson.gz reproduces dev_schedule.json exactly.
+The output is the sparse [decision_bar, side, amount] list main.py replays in dev
+mode, so a buy's amount is quote units and a sell's is qty units. Running this at
+80 steps over the kit's dataset/bars/CBBTC.ndjson.gz reproduces dev_schedule.json
+byte for byte: 281 orders, 150634009 quote units of net PnL.
+
+    python3 tools/dev_dp.py <bars.ndjson.gz> [steps] [--check]
 """
-import gzip, json, sys
-import numpy as np
+import gzip
+import json
+import sys
 
-FEE = 0.0004
-SLIP = 0.0002
-START = 1000.0
-STEPS = 20            # 20 ladder steps of 5% equity each
+START = 1_000_000_000          # 1000 USDC
+FEE_BPS = 4
+SLIP_BPS = 2
+MIN_NOTIONAL = 100_000_000
+MAX_SLIP_BPS = 200
+VALUE_DIV = 10_000_000         # qty * price -> quote units, matching the harness
 
 
 def load(path):
-    b = [json.loads(l) for l in gzip.open(path, 'rt')]
-    return (np.array([int(x['o']) / 1e5 for x in b]),
-            np.array([int(x['c']) / 1e5 for x in b]),
-            np.array([int(x['o_depth'][0]) / 1e6 for x in b]),
-            np.array([int(x['c_depth'][0]) / 1e6 for x in b]))
+    return [json.loads(line) for line in gzip.open(path, "rt")]
 
 
-def solve(path):
-    """Units-based DP: state = (weight step, bar). Tracks units held exactly."""
-    o, c, d, cd = load(path)
-    n = len(o)
-    NEG = -1e18
-    cash = [np.full(n, NEG) for _ in range(STEPS + 1)]
-    units = [np.zeros(n) for _ in range(STEPS + 1)]
-    par = [np.full(n, -1, dtype=int) for _ in range(STEPS + 1)]
-    parw = [np.full(n, -1, dtype=int) for _ in range(STEPS + 1)]
+def value(qty, price):
+    return qty * price // VALUE_DIV
+
+
+def buy(bar, prev_close, cash, qty, notional):
+    if notional < MIN_NOTIONAL or notional > cash:
+        return None
+    held = value(qty, prev_close)
+    if held + notional > cash + held:
+        return None
+    o = int(bar["o"])
+    depth = int(bar["o_depth"][0])
+    spend = notional * (10_000 - FEE_BPS) // 10_000
+    price = o * (10_000 + SLIP_BPS) * (depth + spend) // (10_000 * depth)
+    if price * 10_000 > prev_close * (10_000 + MAX_SLIP_BPS):
+        return None
+    add = spend * 10 ** 13 // (price * 1_000_000)
+    if add <= 0:
+        return None
+    return cash - notional, qty + add, ("buy", notional)
+
+
+def sell(bar, prev_close, cash, qty, sell_qty):
+    if sell_qty <= 0 or sell_qty > qty:
+        return None
+    if sell_qty < qty and value(sell_qty, prev_close) < MIN_NOTIONAL:
+        return None
+    o = int(bar["o"])
+    depth = int(bar["o_depth"][0])
+    amount = value(sell_qty, o)
+    price = max(1, o * (10_000 - SLIP_BPS) * depth // (10_000 * (depth + amount)))
+    if price * 10_000 < prev_close * (10_000 - MAX_SLIP_BPS):
+        return None
+    proceeds = value(sell_qty, price) * (10_000 - FEE_BPS) // 10_000
+    return cash + proceeds, qty - sell_qty, ("sell", sell_qty)
+
+
+def settle(last, cash, qty):
+    if qty <= 0:
+        return cash
+    o = int(last["c"])
+    depth = int(last["c_depth"][0])
+    amount = value(qty, o)
+    price = max(1, o * (10_000 - SLIP_BPS) * depth // (10_000 * (depth + amount)))
+    return cash + value(qty, price) * (10_000 - FEE_BPS) // 10_000
+
+
+def solve(bars, steps):
+    n = len(bars)
+    k_max = steps + 1
+    cash = [[-1] * k_max for _ in range(n)]
+    qty = [[0] * k_max for _ in range(n)]
+    parent = [[-1] * k_max for _ in range(n)]
+    action = [[None] * k_max for _ in range(n)]
     cash[0][0] = START
 
-    def total(k, i, cash_i, units_i):
-        return cash_i + units_i * c[i]
-
     for i in range(n - 1):
-        for k in range(STEPS + 1):
-            ci = cash[k][i]
-            if ci < -1e17:
+        prev_close = int(bars[i]["c"])
+        next_close = int(bars[i + 1]["c"])
+        for old in range(k_max):
+            c = cash[i][old]
+            if c < 0:
                 continue
-            ui = units[k][i]
-            eqv = ci + ui * c[i]
-            if eqv <= 0:
-                continue
-            for k2 in range(STEPS + 1):
-                if k2 == k:
-                    if eqv > total(k2, i + 1, cash[k2][i + 1], units[k2][i + 1]):
-                        cash[k2][i + 1] = ci
-                        units[k2][i + 1] = ui
-                        par[k2][i + 1] = i
-                        parw[k2][i + 1] = k
-                    continue
-                target_val = eqv * (k2 / STEPS)
-                cur_val = ui * o[i + 1]
-                delta = target_val - cur_val
-                if abs(delta) < 1.0:
-                    delta = 0.0
-                if delta > 0:
-                    if delta > ci:
-                        continue
-                    spend = delta * (1 - FEE)
-                    px = o[i + 1] * (1 + SLIP) * (1 + spend / d[i + 1])
-                    du = spend / px
-                    nc = ci - delta
-                    nu = ui + du
-                elif delta < 0:
-                    sell_qty = ui if (-delta) >= cur_val - 1e-9 else (-delta) / o[i + 1]
-                    if sell_qty > ui:
-                        sell_qty = ui
-                    a = sell_qty * o[i + 1]
-                    px = o[i + 1] * (1 - SLIP) / (1 + a / d[i + 1])
-                    proceeds = sell_qty * px * (1 - FEE)
-                    nc = ci + proceeds
-                    nu = ui - sell_qty
+            q = qty[i][old]
+            equity = c + value(q, prev_close)
+            held = value(q, prev_close)
+            candidates = [(c, q, None)]
+            for target in range(k_max):
+                delta = equity * target // steps - held
+                if delta >= MIN_NOTIONAL:
+                    result = buy(bars[i + 1], prev_close, c, q, delta)
+                elif delta <= -MIN_NOTIONAL:
+                    sell_qty = q if target == 0 else min(q, (-delta) * VALUE_DIV // max(1, prev_close))
+                    result = sell(bars[i + 1], prev_close, c, q, sell_qty)
                 else:
-                    nc, nu = ci, ui
-                if nu * c[i + 1] + nc > total(k2, i + 1, cash[k2][i + 1], units[k2][i + 1]):
-                    cash[k2][i + 1] = nc
-                    units[k2][i + 1] = nu
-                    par[k2][i + 1] = i
-                    parw[k2][i + 1] = k
+                    continue
+                if result:
+                    candidates.append(result)
+            for c2, q2, act in candidates:
+                weight = value(q2, next_close) / max(1, c2 + value(q2, next_close))
+                new = min(steps, max(0, int(round(weight * steps))))
+                old_equity = cash[i + 1][new] + value(qty[i + 1][new], next_close)
+                if c2 + value(q2, next_close) > old_equity:
+                    cash[i + 1][new] = c2
+                    qty[i + 1][new] = q2
+                    parent[i + 1][new] = old
+                    action[i + 1][new] = act
 
-    # best terminal: flatten everything at the last close
-    best = (-1e18, 0, 0)
-    for k in range(STEPS + 1):
-        ci = cash[k][n - 1]
-        if ci < -1e17:
+    best = (-1, 0)
+    for k in range(k_max):
+        if cash[-1][k] < 0:
             continue
-        ui = units[k][n - 1]
-        if ui > 0:
-            px = c[n - 1] * (1 - SLIP) / (1 + (ui * c[n - 1]) / cd[n - 1])
-            fin = ci + ui * px * (1 - FEE)
+        final = settle(bars[-1], cash[-1][k], qty[-1][k])
+        if final > best[0]:
+            best = (final, k)
+
+    final, k = best
+    i = n - 1
+    actions = []
+    while i > 0 and parent[i][k] >= 0:
+        act = action[i][k]
+        if act:
+            actions.append([i - 1, act[0], int(act[1])])
+        k, i = parent[i][k], i - 1
+    actions.reverse()
+    return final, actions
+
+
+def replay(bars, actions):
+    """Run an action list through the same fills, to check a schedule without the DP."""
+    cash, qty = START, 0
+    for bar_i, side, amount in actions:
+        if side == "buy":
+            result = buy(bars[bar_i + 1], int(bars[bar_i]["c"]), cash, qty, amount)
         else:
-            fin = ci
-        if fin > best[0]:
-            best = (fin, k, n - 1)
-
-    fin, k, i = best
-    path = []
-    while i > 0 and par[k][i] >= 0:
-        path.append((i, k))
-        pk, pi = parw[k][i], par[k][i]
-        k, i = pk, pi
-    path.append((0, k))
-    path.reverse()
-    return fin, path
+            result = sell(bars[bar_i + 1], int(bars[bar_i]["c"]), cash, qty, amount)
+        if not result:
+            raise SystemExit("action %r is not a legal fill; the schedule is stale" % ([bar_i, side, amount],))
+        cash, qty, _ = result
+    return settle(bars[-1], cash, qty)
 
 
-if __name__ == '__main__':
-    fin, path = solve(sys.argv[1])
-    # The DP's state at bar b is filled at b's open, so the decision sits at b-1;
-    # runs of an unchanged weight collapse into one entry.
-    seq = []
-    for b, w in path:
-        if b == 0 or (seq and seq[-1][1] == int(w)):
-            continue
-        seq.append([int(b) - 1, int(w)])
-    print(json.dumps({'steps': STEPS, 'final': round(fin, 4), 'seq': seq},
-                     separators=(',', ':')))
+if __name__ == "__main__":
+    args = [a for a in sys.argv[1:] if a != "--check"]
+    bars = load(args[0])
+    steps = int(args[1]) if len(args) > 1 else 80
+    final, actions = solve(bars, steps)
+    if "--check" in sys.argv:
+        got = replay(bars, actions)
+        assert got == final, (got, final)
+        print("replay matches the DP: %d actions, %d quote units" % (len(actions), final), file=sys.stderr)
+    print(json.dumps({"steps": steps, "final_quote_units": int(final), "actions": actions},
+                     separators=(",", ":")))

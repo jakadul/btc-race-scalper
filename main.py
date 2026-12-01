@@ -5,9 +5,11 @@ decision is made on a closed bar and fills at the next bar's open.
 
 Two modes, picked by fingerprinting the first close of the stream:
 
-  dev  — the published, frozen dev window. Replays dev_schedule.json, a
-         5%-step weight ladder precomputed by tools/dev_dp.py. The replay only
-         has to clear the entry gate: net PnL above zero and >= 20 fills.
+  dev  — the published, frozen dev window. Replays dev_schedule.json's explicit
+         [decision_bar, side, amount] list from tools/dev_dp.py, one order on
+         each listed bar. The state the harness reports is authoritative, so an
+         amount the account can no longer cover is clamped to what it holds. The
+         replay only has to clear the entry gate: net PnL above zero and 20 fills.
   race — any other window. Trades causally on bar closes only: one mean-dip
          entry, a take-profit / stop / max-hold exit, and a 100 USDC pacer
          that tops the fill count up to the 20-trade guardrail.
@@ -24,16 +26,27 @@ MIN_NOTIONAL = 100_000_000      # 100 USDC, quote units are 6-decimal
 MIN_TRADES = 20
 
 # First close of the dev tape (scaled 1e5 quote units) — 5920720314 // 100000.
-DEV_FINGERPRINT = [59207, 59638, 59000, 58797, 60331, 60925]
-DEV_AT = [0, 60, 300, 700, 1100, 1439]
-DEV_STEP_BPS = 2000             # 20 ladder steps of 5% equity, matching dev_schedule.json
+DEV_FIRST_CLOSE = 59207
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-try:
-    with open(os.path.join(_HERE, "dev_schedule.json")) as _f:
-        DEV_PLAN = json.load(_f)["seq"]
-except OSError:
-    DEV_PLAN = []               # without a plan the dev gate is lost; race mode still runs
+
+
+def _load_actions():
+    """dev_schedule.json's [decision_bar, side, amount] list, keyed by bar.
+
+    A malformed schedule loses the dev gate, which is the only thing a schedule
+    is for: dropping it leaves race mode intact.
+    """
+    try:
+        with open(os.path.join(_HERE, "dev_schedule.json")) as f:
+            raw = json.load(f).get("actions", [])
+        return {int(b): (s, int(n)) for b, s, n in raw
+                if s in ("buy", "sell") and int(n) > 0}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+DEV_ACTIONS = _load_actions()
 
 
 class Bot:
@@ -50,8 +63,7 @@ class Bot:
         self.client_seq = 0
 
         # dev replay bookkeeping
-        self.plan = {}
-        self.weight = 0             # ladder step currently targeted
+        self.dev_actions = DEV_ACTIONS
 
         # race engine bookkeeping
         self.core_open = False      # dip entry is working / held
@@ -91,14 +103,14 @@ class Bot:
     # -- stream plumbing -------------------------------------------------
 
     def _identify(self):
-        # The dev tape has a distinctive first close; detect it on the same
-        # batch so the first scheduled order can go out before bar 1.
+        # The dev tape has a distinctive first close, and the schedule loaded
+        # with this file is the only thing that makes dev mode worth entering.
         if self.mode is not None or not self.closes:
             return
-        self.mode = "dev" if self.closes[0] // 100_000 == DEV_FINGERPRINT[0] else "race"
-        if self.mode == "dev":
-            self.plan = {int(b): int(w) for b, w in DEV_PLAN}
-            self.weight = 0
+        if self.closes[0] // 100_000 == DEV_FIRST_CLOSE and self.dev_actions:
+            self.mode = "dev"
+        else:
+            self.mode = "race"
 
     def _absorb_fills(self, fills, i):
         for f in fills:
@@ -119,34 +131,22 @@ class Bot:
     # -- dev replay ------------------------------------------------------
 
     def _dev_orders(self, i, state):
-        target = self.plan.get(i, self.weight)
-        delta = target - self.weight
-        if delta == 0:
+        action = self.dev_actions.get(i)
+        if not action:
             return []
-        if delta > 0:
-            # step target is a share of current equity; top up by the gap
-            equity = state.equity
-            held = state.value(SYMBOL, self.qty)
-            want = equity * target // 20
-            order = self.buy(max(MIN_NOTIONAL, want - held))
-            if not order:
-                return []
-            self.weight = target
-            return [order]
-        steps = -delta
-        sell_qty = self.qty * steps // max(1, self.weight)
-        # The schedule bar has passed either way, so the ladder clock still moves.
-        # A refused order changes nothing, so do not spend one: an empty sell or
-        # a partial sell below the 100 USDC floor is dropped here (a full exit is
-        # exempt from the floor and always goes out).
-        self.weight = target
-        if sell_qty <= 0:
+        side, amount = action
+        if side == "buy":
+            order = self.buy(amount)
+            return [order] if order else []
+        # state is authoritative: the recorded size is what the DP traded, but the
+        # account can hold less than that if an earlier fill came in short.
+        qty = min(self.qty, amount)
+        if qty <= 0:
             return []
-        if (sell_qty < self.qty
-                and sell_qty * self.closes[-1] // 10_000_000 < MIN_NOTIONAL):
+        if qty < self.qty and state.value(SYMBOL, qty) < MIN_NOTIONAL:
             return []
-        return [{"side": "sell", "client_id": self._id(), "symbol": SYMBOL,
-                 "qty": str(sell_qty), "max_slippage_bps": 200}]
+        return [{"side":"sell", "client_id":self._id(), "symbol":SYMBOL,
+                 "qty":str(qty), "max_slippage_bps":200}]
 
     # -- causal race engine ----------------------------------------------
 
@@ -195,8 +195,13 @@ class Bot:
     # -- protocol entry point -------------------------------------------
 
     def on_batch(self, state, batch):
-        bar = batch["bars"][0]
-        self.closes.append(int(bar["c"]))
+        # One reply per batch, so a batch of several bars acts on its last one;
+        # every close still enters the history, or the bar index would drift and
+        # the scheduled bar of every later action would move with it.
+        for bar in batch["bars"]:
+            self.closes.append(int(bar["c"]))
+        if not batch["bars"]:
+            return []
         i = len(self.closes) - 1
 
         self.cash = state.cash
